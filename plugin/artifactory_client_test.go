@@ -16,6 +16,8 @@ package artifactorysecrets
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -165,6 +167,118 @@ func TestCreateOrUpdatePermissionTargetConflictBody(t *testing.T) {
 	assert.Contains(t, err.Error(), "pt-name")
 	assert.Contains(t, err.Error(), "409")
 	assert.Contains(t, err.Error(), "some artifactory conflict detail")
+}
+
+// newAccessGroupServer returns a test server that answers one Access API group call with the given status.
+// It fails the test if the plugin calls any other path, such as the deprecated api/security/groups.
+func newAccessGroupServer(t *testing.T, method, path string, status int, respBody string, check func(*http.Request)) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method || r.URL.EscapedPath() != path {
+			t.Errorf("unexpected request %s %s, want %s %s", r.Method, r.URL.EscapedPath(), method, path)
+			w.WriteHeader(http.StatusTeapot)
+			return
+		}
+		if check != nil {
+			check(r)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestCreateOrReplaceGroupAccessAPI(t *testing.T) {
+	t.Parallel()
+
+	role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{name: "created", status: http.StatusCreated, body: `{"name":"x"}`},
+		{name: "already exists", status: http.StatusConflict, body: `{"errors":[{"code":"CONFLICT"}]}`},
+		{name: "bad request", status: http.StatusBadRequest, body: `bad input`, wantErr: "HTTP 400: bad input"},
+		// jfrog-client-go retries 5xx and returns its own error, so only the group name is checked.
+		{name: "server error", status: http.StatusInternalServerError, body: `boom`, wantErr: "error creating group"},
+	}
+
+	for _, test := range tests {
+		test := test // capture range var
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newAccessGroupServer(t, http.MethodPost, "/access/api/v2/groups", test.status, test.body, func(r *http.Request) {
+				assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+
+				raw, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				var got map[string]interface{}
+				require.NoError(t, json.Unmarshal(raw, &got))
+				assert.Equal(t, groupName(role), got["name"])
+				assert.Equal(t, "vault plugin group for role", got["description"])
+				assert.Equal(t, false, got["auto_join"])
+				assert.Equal(t, false, got["admin_privileges"])
+			})
+
+			c, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "token"})
+			require.NoError(t, err)
+
+			err = c.CreateOrReplaceGroup(role)
+			if test.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), groupName(role))
+			assert.Contains(t, err.Error(), test.wantErr)
+		})
+	}
+}
+
+func TestDeleteGroupAccessAPI(t *testing.T) {
+	t.Parallel()
+
+	role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{name: "deleted", status: http.StatusNoContent},
+		{name: "not found", status: http.StatusNotFound, body: `{"errors":[{"code":"NOT_FOUND"}]}`},
+		{name: "forbidden", status: http.StatusForbidden, body: `denied`, wantErr: "HTTP 403: denied"},
+	}
+
+	for _, test := range tests {
+		test := test // capture range var
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newAccessGroupServer(t, http.MethodDelete, "/access/api/v2/groups/"+groupName(role), test.status, test.body, func(r *http.Request) {
+				assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
+			})
+
+			c, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "token"})
+			require.NoError(t, err)
+
+			err = c.DeleteGroup(role)
+			if test.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), groupName(role))
+			assert.Contains(t, err.Error(), test.wantErr)
+		})
+	}
 }
 
 type mockArtifactoryClient struct{}

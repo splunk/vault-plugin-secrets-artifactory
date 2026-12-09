@@ -16,9 +16,12 @@ package artifactorysecrets
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -35,6 +38,10 @@ import (
 
 const (
 	clientTTL = 30 * time.Minute
+
+	// accessGroupsAPI is the Access REST API for groups, relative to the Access URL.
+	// It replaces the deprecated Artifactory api/security/groups endpoints.
+	accessGroupsAPI = "api/v2/groups"
 )
 
 type Client interface {
@@ -47,8 +54,9 @@ type Client interface {
 }
 
 type artifactoryClient struct {
-	client       artifactory.ArtifactoryServicesManager
-	accessClient *access.AccessServicesManager
+	client        artifactory.ArtifactoryServicesManager
+	accessClient  *access.AccessServicesManager
+	accessDetails auth.ServiceDetails
 
 	expiration time.Time
 }
@@ -121,6 +129,7 @@ func NewClient(config *ConfigStorageEntry) (Client, error) {
 	}
 
 	ac.accessClient = accessClient
+	ac.accessDetails = accessDetails
 	return ac, nil
 }
 
@@ -128,42 +137,61 @@ func (ac *artifactoryClient) Valid() bool {
 	return ac != nil && time.Now().Before(ac.expiration)
 }
 
-func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
-	params := services.GroupParams{
-		GroupDetails: services.Group{
-			Name:            groupName(role),
-			AutoJoin:        ptr(false),
-			AdminPrivileges: ptr(false),
-		},
-	}
-
-	group, err := ac.client.GetGroup(params)
-	if err != nil {
-		return fmt.Errorf("error fetching a group '%s' - %s", groupName(role), err)
-	}
-	if group != nil {
-		params.ReplaceIfExists = true
-		params.GroupDetails = *group
-		return ac.client.UpdateGroup(params)
-	}
-	params.GroupDetails.Description = fmt.Sprintf("vault plugin group for %s", role.Name)
-	return ac.client.CreateGroup(params)
+// accessGroup is the request body for POST /access/api/v2/groups.
+type accessGroup struct {
+	Name            string `json:"name"`
+	Description     string `json:"description,omitempty"`
+	AutoJoin        bool   `json:"auto_join"`
+	AdminPrivileges bool   `json:"admin_privileges"`
 }
 
-func (ac *artifactoryClient) DeleteGroup(role *RoleStorageEntry) error {
-	params := services.GroupParams{
-		GroupDetails: services.Group{
-			Name: groupName(role),
-		},
-	}
-	group, err := ac.client.GetGroup(params)
+// CreateOrReplaceGroup makes sure the role group exists. It creates the group with the Access API.
+// If the group already exists (HTTP 409), it leaves the group unchanged.
+func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
+	name := groupName(role)
+	content, err := json.Marshal(accessGroup{
+		Name:            name,
+		Description:     fmt.Sprintf("vault plugin group for %s", role.Name),
+		AutoJoin:        false,
+		AdminPrivileges: false,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("error encoding group '%s' - %w", name, err)
 	}
-	if group != nil {
-		return ac.client.DeleteGroup(group.Name)
+
+	httpDetails := ac.accessDetails.CreateHttpClientDetails()
+	if httpDetails.Headers == nil {
+		httpDetails.Headers = map[string]string{}
 	}
-	return nil
+	httpDetails.Headers["Content-Type"] = "application/json"
+
+	resp, body, err := ac.accessClient.Client().SendPost(ac.accessDetails.GetUrl()+accessGroupsAPI, content, &httpDetails)
+	if err != nil {
+		return fmt.Errorf("error creating group '%s' - %w", name, err)
+	}
+	switch resp.StatusCode {
+	case http.StatusCreated, http.StatusConflict:
+		return nil
+	default:
+		return fmt.Errorf("error creating group '%s' - HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+}
+
+// DeleteGroup deletes the role group with the Access API. A group that does not exist (HTTP 404) is not an error.
+func (ac *artifactoryClient) DeleteGroup(role *RoleStorageEntry) error {
+	name := groupName(role)
+	httpDetails := ac.accessDetails.CreateHttpClientDetails()
+
+	resp, body, err := ac.accessClient.Client().SendDelete(ac.accessDetails.GetUrl()+accessGroupsAPI+"/"+url.PathEscape(name), nil, &httpDetails)
+	if err != nil {
+		return fmt.Errorf("error deleting group '%s' - %w", name, err)
+	}
+	switch resp.StatusCode {
+	case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
+		return nil
+	default:
+		return fmt.Errorf("error deleting group '%s' - HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 }
 
 func (ac *artifactoryClient) CreateOrUpdatePermissionTarget(role *RoleStorageEntry, pt *PermissionTarget, ptName string) error {
