@@ -15,33 +15,29 @@
 package artifactorysecrets
 
 import (
-	"context"
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/jfrog/jfrog-client-go/access"
-	accessauth "github.com/jfrog/jfrog-client-go/access/auth"
 	accessservices "github.com/jfrog/jfrog-client-go/access/services"
-	"github.com/jfrog/jfrog-client-go/artifactory"
-	artauth "github.com/jfrog/jfrog-client-go/artifactory/auth"
 	"github.com/jfrog/jfrog-client-go/artifactory/services"
 	"github.com/jfrog/jfrog-client-go/auth"
-	artconfig "github.com/jfrog/jfrog-client-go/config"
-	"github.com/jfrog/jfrog-client-go/utils/log"
+	jfrogutils "github.com/jfrog/jfrog-client-go/utils"
 )
 
 const (
 	clientTTL = 30 * time.Minute
 
-	// accessGroupsAPI is the Access REST API for groups, relative to the Access URL.
-	// It replaces the deprecated Artifactory api/security/groups endpoints.
-	accessGroupsAPI = "api/v2/groups"
+	accessGroupsAPI      = "/access/api/v2/groups"
+	accessTokensAPI      = "/access/api/v1/tokens"
+	permissionTargetsAPI = "/artifactory/api/v2/security/permissions"
 )
 
 type Client interface {
@@ -54,11 +50,11 @@ type Client interface {
 }
 
 type artifactoryClient struct {
-	client        artifactory.ArtifactoryServicesManager
-	accessClient  *access.AccessServicesManager
-	accessDetails auth.ServiceDetails
-
-	expiration time.Time
+	httpClient    *http.Client
+	baseURL       string
+	authorization string
+	userAgent     string
+	expiration    time.Time
 }
 
 var _ Client = &artifactoryClient{}
@@ -68,73 +64,68 @@ func NewClient(config *ConfigStorageEntry) (Client, error) {
 		return nil, fmt.Errorf("artifactory backend configuration has not been set up")
 	}
 
-	ac := &artifactoryClient{
-		expiration: time.Now().Add(clientTTL),
-	}
-
-	log.SetLogger(log.NewLogger(log.INFO, io.Discard))
-
-	artifactoryDetails := artauth.NewArtifactoryDetails()
-	artifactoryDetails.SetUrl(ensureArtifactoryURL(config.BaseURL))
-
-	// For Access microservice
-	accessDetails := accessauth.NewAccessDetails()
-	accessDetails.SetUrl(ensureAccessURL(config.BaseURL))
-
-	if config.BearerToken != "" {
-		artifactoryDetails.SetAccessToken(config.BearerToken)
-		accessDetails.SetAccessToken(config.BearerToken)
-	} else if config.Username != "" && config.Password != "" {
-		artifactoryDetails.SetUser(config.Username)
-		artifactoryDetails.SetPassword(config.Password)
-		accessDetails.SetUser(config.Username)
-		accessDetails.SetPassword(config.Password)
-	} else {
+	var authorization string
+	switch {
+	case config.BearerToken != "":
+		authorization = "Bearer " + config.BearerToken
+	case config.Username != "" && config.Password != "":
+		authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(config.Username+":"+config.Password))
+	default:
 		return nil, fmt.Errorf("bearer token and/or username/password not configured")
 	}
 
-	// Note: do not reuse Vault request context here as this client is cached between requests.
-	artifactoryServiceConfig, err := artconfig.NewConfigBuilder().
-		SetServiceDetails(artifactoryDetails).
-		SetOverallRequestTimeout(config.ClientTimeout).
-		// SetDryRun(false).
-		SetContext(context.Background()).
-		SetThreads(1).
-		Build()
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to build artifactory service config - %w", err)
-	}
-
-	client, err := artifactory.New(artifactoryServiceConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build artifactory client - %w", err)
-	}
-
-	ac.client = client
-
-	accessServicesConfig, err := artconfig.NewConfigBuilder().
-		SetServiceDetails(accessDetails).
-		SetContext(context.Background()).
-		SetThreads(1).
-		Build()
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to build access service config - %w", err)
-	}
-
-	accessClient, err := access.New(accessServicesConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build access client - %w", err)
-	}
-
-	ac.accessClient = accessClient
-	ac.accessDetails = accessDetails
-	return ac, nil
+	return &artifactoryClient{
+		httpClient: &http.Client{
+			Timeout: config.ClientTimeout,
+			// Keep authenticated writes on the configured JFrog endpoint.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		baseURL:       trimEndpoints(config.BaseURL),
+		authorization: authorization,
+		userAgent:     jfrogutils.GetUserAgent(),
+		expiration:    time.Now().Add(clientTTL),
+	}, nil
 }
 
 func (ac *artifactoryClient) Valid() bool {
 	return ac != nil && time.Now().Before(ac.expiration)
+}
+
+func (ac *artifactoryClient) sendJSON(method, path string, payload any, acceptedStatus ...int) ([]byte, error) {
+	var content []byte
+	if payload != nil {
+		var err error
+		content, err = json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("error encoding request: %w", err)
+		}
+	}
+
+	req, err := http.NewRequest(method, ac.baseURL+path, bytes.NewReader(content))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", ac.authorization)
+	req.Header.Set("User-Agent", ac.userAgent)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	// A write can take effect even if its response fails. Let the caller decide whether to retry.
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("HTTP %d: error reading response: %w", resp.StatusCode, err)
+	}
+	if !slices.Contains(acceptedStatus, resp.StatusCode) {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return body, nil
 }
 
 // accessGroup is the request body for POST /access/api/v2/groups.
@@ -149,71 +140,42 @@ type accessGroup struct {
 // If the group already exists (HTTP 409), it leaves the group unchanged.
 func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
 	name := groupName(role)
-	content, err := json.Marshal(accessGroup{
-		Name:            name,
-		Description:     fmt.Sprintf("vault plugin group for %s", role.Name),
-		AutoJoin:        false,
-		AdminPrivileges: false,
-	})
-	if err != nil {
-		return fmt.Errorf("error encoding group '%s' - %w", name, err)
-	}
-
-	httpDetails := ac.accessDetails.CreateHttpClientDetails()
-	if httpDetails.Headers == nil {
-		httpDetails.Headers = map[string]string{}
-	}
-	httpDetails.Headers["Content-Type"] = "application/json"
-
-	resp, body, err := ac.accessClient.Client().SendPost(ac.accessDetails.GetUrl()+accessGroupsAPI, content, &httpDetails)
+	group := accessGroup{Name: name, Description: fmt.Sprintf("vault plugin group for %s", role.Name)}
+	_, err := ac.sendJSON(http.MethodPost, accessGroupsAPI, group, http.StatusCreated, http.StatusConflict)
 	if err != nil {
 		return fmt.Errorf("error creating group '%s' - %w", name, err)
 	}
-	switch resp.StatusCode {
-	case http.StatusCreated, http.StatusConflict:
-		return nil
-	default:
-		return fmt.Errorf("error creating group '%s' - HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
+	return nil
 }
 
 // DeleteGroup deletes the role group with the Access API. A group that does not exist (HTTP 404) is not an error.
 func (ac *artifactoryClient) DeleteGroup(role *RoleStorageEntry) error {
 	name := groupName(role)
-	httpDetails := ac.accessDetails.CreateHttpClientDetails()
-
-	resp, body, err := ac.accessClient.Client().SendDelete(ac.accessDetails.GetUrl()+accessGroupsAPI+"/"+url.PathEscape(name), nil, &httpDetails)
+	_, err := ac.sendJSON(http.MethodDelete, accessGroupsAPI+"/"+url.PathEscape(name), nil,
+		http.StatusNoContent, http.StatusOK, http.StatusNotFound)
 	if err != nil {
 		return fmt.Errorf("error deleting group '%s' - %w", name, err)
 	}
-	switch resp.StatusCode {
-	case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
-		return nil
-	default:
-		return fmt.Errorf("error deleting group '%s' - HTTP %d: %s", name, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
+	return nil
 }
 
 func (ac *artifactoryClient) CreateOrUpdatePermissionTarget(role *RoleStorageEntry, pt *PermissionTarget, ptName string) error {
 	params := services.PermissionTargetParams{}
 	convertPermissionTarget(pt, &params, groupName(role), ptName)
 
-	err := ac.client.UpdatePermissionTarget(params)
-	// jfrog-client-go maps any HTTP 409 to a fixed "already exists" message and drops the response body.
-	var conflictErr *services.PermissionTargetAlreadyExistsError
-	if errors.As(err, &conflictErr) && conflictErr.InnerError != nil {
-		return fmt.Errorf("conflict updating permission target '%s' - %w", ptName, conflictErr.InnerError)
+	_, err := ac.sendJSON(http.MethodPut, permissionTargetsAPI+"/"+url.PathEscape(ptName), params,
+		http.StatusOK, http.StatusCreated)
+	if err != nil {
+		return fmt.Errorf("error updating permission target '%s' - %w", ptName, err)
 	}
-	return err
+	return nil
 }
 
 func (ac *artifactoryClient) DeletePermissionTarget(ptName string) error {
-	params, err := ac.client.GetPermissionTarget(ptName)
+	_, err := ac.sendJSON(http.MethodDelete, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil,
+		http.StatusOK, http.StatusNotFound)
 	if err != nil {
-		return err
-	}
-	if params != nil {
-		return ac.client.DeletePermissionTarget(params.Name)
+		return fmt.Errorf("error deleting permission target '%s' - %w", ptName, err)
 	}
 	return nil
 }
@@ -238,5 +200,13 @@ func (ac *artifactoryClient) CreateToken(tokenReq TokenCreateEntry, role *RoleSt
 		Description: fmt.Sprintf("Generated from %s", pluginPrefix),
 	}
 
-	return ac.accessClient.CreateAccessToken(params)
+	var token auth.CreateTokenResponseData
+	body, err := ac.sendJSON(http.MethodPost, accessTokensAPI, params, http.StatusOK)
+	if err != nil {
+		return token, fmt.Errorf("error creating token - %w", err)
+	}
+	if err := json.Unmarshal(body, &token); err != nil {
+		return token, fmt.Errorf("error decoding token response: %w", err)
+	}
+	return token, nil
 }

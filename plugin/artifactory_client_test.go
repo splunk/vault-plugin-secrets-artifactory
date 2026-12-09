@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/vault/sdk/logical"
-	"github.com/jfrog/jfrog-client-go/artifactory"
 	"github.com/jfrog/jfrog-client-go/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,12 +61,11 @@ func TestArtAccNewClient(t *testing.T) {
 	username := os.Getenv("ARTIFACTORY_USER")
 	password := os.Getenv("ARTIFACTORY_PASSWORD")
 
-	require := require.New(t)
-	require.NotEmpty(baseUrl)
-	require.NotEmpty(bearerToken)
-	require.NotEmpty(username)
-	require.NotEmpty(password)
-	require.True(strings.HasSuffix(baseUrl, "/"))
+	require.NotEmpty(t, baseUrl)
+	require.NotEmpty(t, bearerToken)
+	require.NotEmpty(t, username)
+	require.NotEmpty(t, password)
+	require.True(t, strings.HasSuffix(baseUrl, "/"))
 
 	tests := []struct {
 		name   string
@@ -95,16 +93,13 @@ func TestArtAccNewClient(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			c, err := NewClient(test.config)
-			assert.NoError(t, err)
-			assert.NotNil(t, c)
+			require.NoError(t, err)
 			assert.True(t, c.Valid())
-			ac, ok := c.(*artifactoryClient)
-			require.True(ok)
 
-			// call an api endpoint to verify working auth
-			users, err := ac.client.GetAllUsers()
-			require.NoError(err)
-			require.NotNil(users)
+			// Probe authentication with the same endpoint used before the refactor.
+			body, err := c.(*artifactoryClient).sendJSON(http.MethodGet, "/artifactory/api/security/users", nil, http.StatusOK)
+			require.NoError(t, err)
+			require.NotEmpty(t, body)
 		})
 	}
 }
@@ -169,26 +164,6 @@ func TestCreateOrUpdatePermissionTargetConflictBody(t *testing.T) {
 	assert.Contains(t, err.Error(), "some artifactory conflict detail")
 }
 
-// newAccessGroupServer returns a test server that answers one Access API group call with the given status.
-// It fails the test if the plugin calls any other path, such as the deprecated api/security/groups.
-func newAccessGroupServer(t *testing.T, method, path string, status int, respBody string, check func(*http.Request)) *httptest.Server {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != method || r.URL.EscapedPath() != path {
-			t.Errorf("unexpected request %s %s, want %s %s", r.Method, r.URL.EscapedPath(), method, path)
-			w.WriteHeader(http.StatusTeapot)
-			return
-		}
-		if check != nil {
-			check(r)
-		}
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(respBody))
-	}))
-	t.Cleanup(server.Close)
-	return server
-}
-
 func TestCreateOrReplaceGroupAccessAPI(t *testing.T) {
 	t.Parallel()
 
@@ -203,8 +178,7 @@ func TestCreateOrReplaceGroupAccessAPI(t *testing.T) {
 		{name: "created", status: http.StatusCreated, body: `{"name":"x"}`},
 		{name: "already exists", status: http.StatusConflict, body: `{"errors":[{"code":"CONFLICT"}]}`},
 		{name: "bad request", status: http.StatusBadRequest, body: `bad input`, wantErr: "HTTP 400: bad input"},
-		// jfrog-client-go retries 5xx and returns its own error, so only the group name is checked.
-		{name: "server error", status: http.StatusInternalServerError, body: `boom`, wantErr: "error creating group"},
+		{name: "server error", status: http.StatusInternalServerError, body: `boom`, wantErr: "HTTP 500: boom"},
 	}
 
 	for _, test := range tests {
@@ -212,7 +186,7 @@ func TestCreateOrReplaceGroupAccessAPI(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			server := newAccessGroupServer(t, http.MethodPost, "/access/api/v2/groups", test.status, test.body, func(r *http.Request) {
+			server := newJFrogTestServer(t, http.MethodPost, "/access/api/v2/groups", test.status, test.body, func(r *http.Request) {
 				assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
 				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
 
@@ -253,6 +227,7 @@ func TestDeleteGroupAccessAPI(t *testing.T) {
 		wantErr string
 	}{
 		{name: "deleted", status: http.StatusNoContent},
+		{name: "deleted with response", status: http.StatusOK, body: "deleted"},
 		{name: "not found", status: http.StatusNotFound, body: `{"errors":[{"code":"NOT_FOUND"}]}`},
 		{name: "forbidden", status: http.StatusForbidden, body: `denied`, wantErr: "HTTP 403: denied"},
 	}
@@ -262,7 +237,7 @@ func TestDeleteGroupAccessAPI(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			server := newAccessGroupServer(t, http.MethodDelete, "/access/api/v2/groups/"+groupName(role), test.status, test.body, func(r *http.Request) {
+			server := newJFrogTestServer(t, http.MethodDelete, "/access/api/v2/groups/"+groupName(role), test.status, test.body, func(r *http.Request) {
 				assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
 			})
 
@@ -306,9 +281,8 @@ func (ac *mockArtifactoryClient) CreateToken(tokenReq TokenCreateEntry, role *Ro
 	return auth.CreateTokenResponseData{}, nil
 }
 
-// getAccClient returns the underlying artifactory services manager for full access to the Artifactory API.
-// This is used in integration tests to validate permission targets and groups.
-func mustGetAccClient(ctx context.Context, t *testing.T, req *logical.Request, b logical.Backend) artifactory.ArtifactoryServicesManager {
+// mustGetAccClient gives acceptance tests access to the cached HTTP client for readback.
+func mustGetAccClient(ctx context.Context, t *testing.T, req *logical.Request, b logical.Backend) *artifactoryClient {
 	t.Helper()
 
 	backend, ok := b.(*ArtifactoryBackend)
@@ -317,9 +291,8 @@ func mustGetAccClient(ctx context.Context, t *testing.T, req *logical.Request, b
 	ac, err := backend.getClient(ctx, req.Storage)
 	require.NoError(t, err, "Artifactory client error: %s", err)
 
-	// get the actual Jfrog Client
 	acImpl, ok := ac.(*artifactoryClient)
 	require.True(t, ok, "invalid artifactory client implementation")
 
-	return acImpl.client
+	return acImpl
 }

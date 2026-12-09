@@ -48,7 +48,7 @@ var configSchema = map[string]*framework.FieldSchema{
 	},
 	"client_timeout": {
 		Type:        framework.TypeDurationSecond,
-		Description: "Artifactory HTTP client timeout at Transport layer. If <=0, will use system default(30).",
+		Description: "Maximum time in seconds for each JFrog API request. Defaults to 30 seconds.",
 		Default:     30,
 	},
 }

@@ -64,16 +64,6 @@ func trimEndpoints(url string) string {
 	return s
 }
 
-func ensureAccessURL(url string) string {
-	s := trimEndpoints(url)
-	return fmt.Sprintf("%s/access/", s)
-}
-
-func ensureArtifactoryURL(url string) string {
-	s := trimEndpoints(url)
-	return fmt.Sprintf("%s/artifactory/", s)
-}
-
 func convertPermissionTarget(fromPt *PermissionTarget, toPt *services.PermissionTargetParams, groupName, ptName string) {
 
 	if fromPt.Repo != nil {
