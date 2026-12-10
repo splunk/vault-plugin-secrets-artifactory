@@ -16,6 +16,7 @@ package artifactorysecrets
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/go-retryablehttp"
 	accessservices "github.com/jfrog/jfrog-client-go/access/services"
 	"github.com/jfrog/jfrog-client-go/artifactory/services"
 	"github.com/jfrog/jfrog-client-go/auth"
@@ -51,6 +53,7 @@ type Client interface {
 
 type artifactoryClient struct {
 	httpClient    *http.Client
+	deleteClient  *retryablehttp.Client
 	baseURL       string
 	authorization string
 	userAgent     string
@@ -74,11 +77,27 @@ func NewClient(config *ConfigStorageEntry) (Client, error) {
 		return nil, fmt.Errorf("bearer token and/or username/password not configured")
 	}
 
+	// The retry wrapper can close idle connections on failure. Keep the pool local to the mount.
+	transport := http.DefaultTransport
+	if pool, ok := transport.(*http.Transport); ok {
+		transport = pool.Clone()
+	}
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   config.ClientTimeout,
+		// Keep authenticated writes on the configured JFrog endpoint.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	return &artifactoryClient{
-		httpClient: &http.Client{
-			Timeout: config.ClientTimeout,
-			// Keep authenticated writes on the configured JFrog endpoint.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		httpClient: httpClient,
+		deleteClient: &retryablehttp.Client{
+			HTTPClient:   httpClient,
+			RetryMax:     3,
+			RetryWaitMin: 100 * time.Millisecond,
+			RetryWaitMax: time.Second,
+			CheckRetry:   retryablehttp.DefaultRetryPolicy,
+			Backoff:      retryablehttp.DefaultBackoff,
+			ErrorHandler: retryablehttp.PassthroughErrorHandler,
 		},
 		baseURL:       trimEndpoints(config.BaseURL),
 		authorization: authorization,
@@ -92,16 +111,24 @@ func (ac *artifactoryClient) Valid() bool {
 }
 
 func (ac *artifactoryClient) sendJSON(method, path string, payload any, acceptedStatus ...int) ([]byte, error) {
-	var content []byte
+	var content io.Reader
 	if payload != nil {
-		var err error
-		content, err = json.Marshal(payload)
+		encoded, err := json.Marshal(payload)
 		if err != nil {
 			return nil, fmt.Errorf("error encoding request: %w", err)
 		}
+		content = bytes.NewReader(encoded)
 	}
 
-	req, err := http.NewRequest(method, ac.baseURL+path, bytes.NewReader(content))
+	ctx := context.Background()
+	if method == http.MethodDelete && ac.httpClient.Timeout > 0 {
+		// All attempts, backoff, and the final body read share the same deadline.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ac.httpClient.Timeout)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, ac.baseURL+path, content)
 	if err != nil {
 		return nil, err
 	}
@@ -111,12 +138,13 @@ func (ac *artifactoryClient) sendJSON(method, path string, payload any, accepted
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	// A write can take effect even if its response fails. Let the caller decide whether to retry.
-	resp, err := ac.httpClient.Do(req)
+	resp, err := ac.doRequest(req)
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -126,6 +154,18 @@ func (ac *artifactoryClient) sendJSON(method, path string, payload any, accepted
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return body, nil
+}
+
+func (ac *artifactoryClient) doRequest(req *http.Request) (*http.Response, error) {
+	// Cleanup can repeat safely. A token can be issued even if its response fails.
+	if req.Method != http.MethodDelete {
+		return ac.httpClient.Do(req)
+	}
+	retryReq, err := retryablehttp.FromRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	return ac.deleteClient.Do(retryReq)
 }
 
 // accessGroup is the request body for POST /access/api/v2/groups.

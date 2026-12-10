@@ -48,7 +48,7 @@ var configSchema = map[string]*framework.FieldSchema{
 	},
 	"client_timeout": {
 		Type:        framework.TypeDurationSecond,
-		Description: "Maximum time in seconds for each JFrog API request. Defaults to 30 seconds.",
+		Description: "Maximum time in seconds for each JFrog API request, including delete retries. Defaults to 30 seconds.",
 		Default:     30,
 	},
 }

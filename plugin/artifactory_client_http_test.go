@@ -16,6 +16,7 @@ package artifactorysecrets
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -89,8 +90,16 @@ func serveClientOperation(w http.ResponseWriter, r *http.Request, role *RoleStor
 }
 
 func TestCachedJFrogClientConcurrent(t *testing.T) {
+	const callsPerOperation = 8
+	const transientDeleteFailures = 2
 	role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+	var deleteAttempts atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && deleteAttempts.Add(1) <= transientDeleteFailures {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		serveClientOperation(w, r, role)
 	}))
 	t.Cleanup(server.Close)
@@ -105,7 +114,7 @@ func TestCachedJFrogClientConcurrent(t *testing.T) {
 	start := make(chan struct{})
 	var requests sync.WaitGroup
 	operations := testClientOperations(role)
-	for range 8 {
+	for range callsPerOperation {
 		for _, op := range operations {
 			requests.Go(func() {
 				<-start
@@ -118,6 +127,7 @@ func TestCachedJFrogClientConcurrent(t *testing.T) {
 	}
 	close(start)
 	requests.Wait()
+	assert.Equal(t, int32(2*callsPerOperation+transientDeleteFailures), deleteAttempts.Load(), "DELETE attempts including retries")
 }
 
 func TestJFrogClientTimeout(t *testing.T) {
@@ -260,4 +270,106 @@ func TestDeletePermissionTargetAlreadyAbsent(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, client.DeletePermissionTarget("pt-name"))
+}
+
+func TestJFrogDeleteRetries(t *testing.T) {
+	role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+	deletes := []struct {
+		name string
+		path string
+		call func(Client) error
+	}{
+		{"group", "/access/api/v2/groups/" + groupName(role), func(c Client) error { return c.DeleteGroup(role) }},
+		{"permission target", "/artifactory/api/v2/security/permissions/pt-name", func(c Client) error {
+			return c.DeletePermissionTarget("pt-name")
+		}},
+	}
+	tests := []struct {
+		name     string
+		statuses []int
+		wantErr  string
+	}{
+		{"recovery", []int{503, 429, 404}, ""},
+		{"exhaustion", []int{503, 503, 503, 503}, "HTTP 503: attempt 4"},
+		{"forbidden", []int{403}, "HTTP 403: attempt 1"},
+		{"not implemented", []int{501}, "HTTP 501: attempt 1"},
+	}
+	for _, op := range deletes {
+		for _, test := range tests {
+			t.Run(op.name+"/"+test.name, func(t *testing.T) {
+				var attempts atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodDelete, r.Method)
+					assert.Equal(t, op.path, r.URL.Path)
+					assert.Equal(t, "Bearer fake-token", r.Header.Get("Authorization"))
+					attempt := int(attempts.Add(1))
+					if attempt > len(test.statuses) {
+						t.Errorf("unexpected DELETE attempt %d", attempt)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(test.statuses[attempt-1])
+					_, _ = fmt.Fprintf(w, " \n attempt %d \n ", attempt)
+				}))
+				t.Cleanup(server.Close)
+				client, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "fake-token", ClientTimeout: time.Second})
+				require.NoError(t, err)
+
+				err = op.call(client)
+				if test.wantErr == "" {
+					assert.NoError(t, err)
+				} else {
+					assert.ErrorContains(t, err, test.wantErr)
+				}
+				assert.Equal(t, len(test.statuses), int(attempts.Load()), "DELETE attempts")
+			})
+		}
+	}
+}
+
+func TestJFrogDeleteRetryDeadline(t *testing.T) {
+	t.Run("cancels backoff", func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		t.Cleanup(server.Close)
+		client, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "fake-token", ClientTimeout: timeout})
+		require.NoError(t, err)
+
+		start := time.Now()
+		err = client.DeletePermissionTarget("pt-name")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(start), 3*timeout)
+		assert.Equal(t, int32(1), attempts.Load(), "DELETE attempts")
+	})
+
+	t.Run("covers the final response body", func(t *testing.T) {
+		const timeout = 400 * time.Millisecond
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				time.Sleep(timeout / 2)
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		}))
+		t.Cleanup(server.Close)
+		client, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "fake-token", ClientTimeout: timeout})
+		require.NoError(t, err)
+
+		start := time.Now()
+		err = client.DeleteGroup(&RoleStorageEntry{Name: "role", RoleID: roleID("role")})
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(start), timeout+timeout/3)
+		assert.Equal(t, int32(2), attempts.Load(), "DELETE attempts")
+	})
 }
