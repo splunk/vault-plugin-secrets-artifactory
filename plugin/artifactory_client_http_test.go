@@ -263,6 +263,36 @@ func TestCreateTokenReturnsRedirect(t *testing.T) {
 	require.ErrorContains(t, err, "HTTP 307: use the canonical URL")
 }
 
+func TestCreateOrUpdatePermissionTargetRetries(t *testing.T) {
+	const path = "/artifactory/api/v2/security/permissions/pt-name"
+	const wantBody = `{"name":"pt-name","repo":{"repositories":["repo"],"actions":{"groups":{"vault-plugin.role-id":["read"]}}}}`
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		assert.Equal(t, path, r.URL.EscapedPath())
+		assert.Equal(t, "Bearer fake-token", r.Header.Get("Authorization"))
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		body, err := io.ReadAll(r.Body)
+		if assert.NoError(t, err) {
+			assert.Equal(t, wantBody, string(body))
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "fake-token", ClientTimeout: time.Second})
+	require.NoError(t, err)
+	role := &RoleStorageEntry{Name: "role", RoleID: "role-id"}
+	pt := &PermissionTarget{Repo: &Permission{Repositories: []string{"repo"}, Operations: []string{"read"}}}
+
+	assert.NoError(t, client.CreateOrUpdatePermissionTarget(role, pt, "pt-name"))
+	assert.Equal(t, int32(2), attempts.Load(), "permission target PUT attempts")
+}
+
 func TestDeletePermissionTargetAlreadyAbsent(t *testing.T) {
 	server := newJFrogTestServer(t, http.MethodDelete, "/artifactory/api/v2/security/permissions/pt-name", http.StatusNotFound,
 		"permission target not found", nil)
@@ -328,8 +358,8 @@ func TestJFrogDeleteRetries(t *testing.T) {
 	}
 }
 
-func TestJFrogDeleteRetryDeadline(t *testing.T) {
-	t.Run("cancels backoff", func(t *testing.T) {
+func TestJFrogRetryDeadline(t *testing.T) {
+	t.Run("delete cancels backoff", func(t *testing.T) {
 		const timeout = 100 * time.Millisecond
 		var attempts atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -348,10 +378,14 @@ func TestJFrogDeleteRetryDeadline(t *testing.T) {
 		assert.Equal(t, int32(1), attempts.Load(), "DELETE attempts")
 	})
 
-	t.Run("covers the final response body", func(t *testing.T) {
+	t.Run("put covers the final response body", func(t *testing.T) {
 		const timeout = 400 * time.Millisecond
 		var attempts atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPut, r.Method)
+			if _, err := io.Copy(io.Discard, r.Body); !assert.NoError(t, err) {
+				return
+			}
 			if attempts.Add(1) == 1 {
 				time.Sleep(timeout / 2)
 				w.Header().Set("Retry-After", "0")
@@ -365,11 +399,13 @@ func TestJFrogDeleteRetryDeadline(t *testing.T) {
 		t.Cleanup(server.Close)
 		client, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "fake-token", ClientTimeout: timeout})
 		require.NoError(t, err)
+		role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+		pt := &PermissionTarget{Repo: &Permission{Repositories: []string{"repo"}, Operations: []string{"read"}}}
 
 		start := time.Now()
-		err = client.DeleteGroup(&RoleStorageEntry{Name: "role", RoleID: roleID("role")})
+		err = client.CreateOrUpdatePermissionTarget(role, pt, "pt-name")
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Less(t, time.Since(start), timeout+timeout/3)
-		assert.Equal(t, int32(2), attempts.Load(), "DELETE attempts")
+		assert.Equal(t, int32(2), attempts.Load(), "permission target PUT attempts")
 	})
 }

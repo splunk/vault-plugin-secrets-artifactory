@@ -553,7 +553,7 @@ func assertPermissionTarget(t *testing.T, ac *artifactoryClient, role *RoleStora
 	t.Helper()
 	ptName := permissionTargetName(role.Name, permissionTargetIndex)
 	expected := role.PermissionTargets[permissionTargetIndex]
-	body, err := ac.sendJSON(http.MethodGet, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil, http.StatusOK)
+	body, err := ac.sendJSON(singleAttempt, http.MethodGet, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil, http.StatusOK)
 	require.NoError(t, err, "Error retrieving permission target from Artifactory")
 	var actual services.PermissionTargetParams
 	require.NoError(t, json.Unmarshal(body, &actual))
@@ -577,14 +577,14 @@ func assertPermissionTarget(t *testing.T, ac *artifactoryClient, role *RoleStora
 func assertPermissionTargetDeleted(t *testing.T, ac *artifactoryClient, role *RoleStorageEntry, permissionTargetIndex int) {
 	t.Helper()
 	ptName := permissionTargetName(role.Name, permissionTargetIndex)
-	_, err := ac.sendJSON(http.MethodGet, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil, http.StatusNotFound)
+	_, err := ac.sendJSON(singleAttempt, http.MethodGet, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil, http.StatusNotFound)
 	assert.NoError(t, err)
 }
 
 func assertGroupDeleted(t *testing.T, ac *artifactoryClient, role *RoleStorageEntry) {
 	t.Helper()
 	name := groupName(role)
-	_, err := ac.sendJSON(http.MethodGet, accessGroupsAPI+"/"+url.PathEscape(name), nil, http.StatusNotFound)
+	_, err := ac.sendJSON(singleAttempt, http.MethodGet, accessGroupsAPI+"/"+url.PathEscape(name), nil, http.StatusNotFound)
 	assert.NoError(t, err, "Group %s should be deleted", name)
 }
 

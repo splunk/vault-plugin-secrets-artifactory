@@ -42,6 +42,13 @@ const (
 	permissionTargetsAPI = "/artifactory/api/v2/security/permissions"
 )
 
+type retryMode uint8
+
+const (
+	singleAttempt retryMode = iota
+	retryTransientFailures
+)
+
 type Client interface {
 	CreateOrReplaceGroup(role *RoleStorageEntry) error
 	DeleteGroup(role *RoleStorageEntry) error
@@ -52,8 +59,7 @@ type Client interface {
 }
 
 type artifactoryClient struct {
-	httpClient    *http.Client
-	deleteClient  *retryablehttp.Client
+	retryClient   *retryablehttp.Client
 	baseURL       string
 	authorization string
 	userAgent     string
@@ -89,8 +95,7 @@ func NewClient(config *ConfigStorageEntry) (Client, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return &artifactoryClient{
-		httpClient: httpClient,
-		deleteClient: &retryablehttp.Client{
+		retryClient: &retryablehttp.Client{
 			HTTPClient:   httpClient,
 			RetryMax:     3,
 			RetryWaitMin: 100 * time.Millisecond,
@@ -110,7 +115,7 @@ func (ac *artifactoryClient) Valid() bool {
 	return ac != nil && time.Now().Before(ac.expiration)
 }
 
-func (ac *artifactoryClient) sendJSON(method, path string, payload any, acceptedStatus ...int) ([]byte, error) {
+func (ac *artifactoryClient) sendJSON(retry retryMode, method, path string, payload any, acceptedStatus ...int) ([]byte, error) {
 	var content io.Reader
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
@@ -121,10 +126,10 @@ func (ac *artifactoryClient) sendJSON(method, path string, payload any, accepted
 	}
 
 	ctx := context.Background()
-	if method == http.MethodDelete && ac.httpClient.Timeout > 0 {
+	if timeout := ac.retryClient.HTTPClient.Timeout; retry == retryTransientFailures && timeout > 0 {
 		// All attempts, backoff, and the final body read share the same deadline.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, ac.httpClient.Timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
@@ -138,7 +143,7 @@ func (ac *artifactoryClient) sendJSON(method, path string, payload any, accepted
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := ac.doRequest(req)
+	resp, err := ac.doRequest(req, retry)
 	if resp != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
@@ -156,16 +161,15 @@ func (ac *artifactoryClient) sendJSON(method, path string, payload any, accepted
 	return body, nil
 }
 
-func (ac *artifactoryClient) doRequest(req *http.Request) (*http.Response, error) {
-	// Cleanup can repeat safely. A token can be issued even if its response fails.
-	if req.Method != http.MethodDelete {
-		return ac.httpClient.Do(req)
+func (ac *artifactoryClient) doRequest(req *http.Request, retry retryMode) (*http.Response, error) {
+	if retry != retryTransientFailures {
+		return ac.retryClient.HTTPClient.Do(req)
 	}
 	retryReq, err := retryablehttp.FromRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	return ac.deleteClient.Do(retryReq)
+	return ac.retryClient.Do(retryReq)
 }
 
 // accessGroup is the request body for POST /access/api/v2/groups.
@@ -181,7 +185,7 @@ type accessGroup struct {
 func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
 	name := groupName(role)
 	group := accessGroup{Name: name, Description: fmt.Sprintf("vault plugin group for %s", role.Name)}
-	_, err := ac.sendJSON(http.MethodPost, accessGroupsAPI, group, http.StatusCreated, http.StatusConflict)
+	_, err := ac.sendJSON(singleAttempt, http.MethodPost, accessGroupsAPI, group, http.StatusCreated, http.StatusConflict)
 	if err != nil {
 		return fmt.Errorf("error creating group '%s' - %w", name, err)
 	}
@@ -191,7 +195,7 @@ func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error 
 // DeleteGroup deletes the role group with the Access API. A group that does not exist (HTTP 404) is not an error.
 func (ac *artifactoryClient) DeleteGroup(role *RoleStorageEntry) error {
 	name := groupName(role)
-	_, err := ac.sendJSON(http.MethodDelete, accessGroupsAPI+"/"+url.PathEscape(name), nil,
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodDelete, accessGroupsAPI+"/"+url.PathEscape(name), nil,
 		http.StatusNoContent, http.StatusOK, http.StatusNotFound)
 	if err != nil {
 		return fmt.Errorf("error deleting group '%s' - %w", name, err)
@@ -203,7 +207,7 @@ func (ac *artifactoryClient) CreateOrUpdatePermissionTarget(role *RoleStorageEnt
 	params := services.PermissionTargetParams{}
 	convertPermissionTarget(pt, &params, groupName(role), ptName)
 
-	_, err := ac.sendJSON(http.MethodPut, permissionTargetsAPI+"/"+url.PathEscape(ptName), params,
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodPut, permissionTargetsAPI+"/"+url.PathEscape(ptName), params,
 		http.StatusOK, http.StatusCreated)
 	if err != nil {
 		return fmt.Errorf("error updating permission target '%s' - %w", ptName, err)
@@ -212,7 +216,7 @@ func (ac *artifactoryClient) CreateOrUpdatePermissionTarget(role *RoleStorageEnt
 }
 
 func (ac *artifactoryClient) DeletePermissionTarget(ptName string) error {
-	_, err := ac.sendJSON(http.MethodDelete, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil,
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodDelete, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil,
 		http.StatusOK, http.StatusNotFound)
 	if err != nil {
 		return fmt.Errorf("error deleting permission target '%s' - %w", ptName, err)
@@ -241,7 +245,8 @@ func (ac *artifactoryClient) CreateToken(tokenReq TokenCreateEntry, role *RoleSt
 	}
 
 	var token auth.CreateTokenResponseData
-	body, err := ac.sendJSON(http.MethodPost, accessTokensAPI, params, http.StatusOK)
+	// JFrog can issue the token even if the response fails.
+	body, err := ac.sendJSON(singleAttempt, http.MethodPost, accessTokensAPI, params, http.StatusOK)
 	if err != nil {
 		return token, fmt.Errorf("error creating token - %w", err)
 	}

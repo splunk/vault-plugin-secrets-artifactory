@@ -97,7 +97,7 @@ func TestArtAccNewClient(t *testing.T) {
 			assert.True(t, c.Valid())
 
 			// Probe authentication with the same endpoint used before the refactor.
-			body, err := c.(*artifactoryClient).sendJSON(http.MethodGet, "/artifactory/api/security/users", nil, http.StatusOK)
+			body, err := c.(*artifactoryClient).sendJSON(singleAttempt, http.MethodGet, "/artifactory/api/security/users", nil, http.StatusOK)
 			require.NoError(t, err)
 			require.NotEmpty(t, body)
 		})
