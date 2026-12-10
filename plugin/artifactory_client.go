@@ -185,7 +185,7 @@ type accessGroup struct {
 func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
 	name := groupName(role)
 	group := accessGroup{Name: name, Description: fmt.Sprintf("vault plugin group for %s", role.Name)}
-	_, err := ac.sendJSON(singleAttempt, http.MethodPost, accessGroupsAPI, group, http.StatusCreated, http.StatusConflict)
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodPost, accessGroupsAPI, group, http.StatusCreated, http.StatusConflict)
 	if err != nil {
 		return fmt.Errorf("error creating group '%s' - %w", name, err)
 	}

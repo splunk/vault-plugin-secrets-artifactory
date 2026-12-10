@@ -18,9 +18,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/vault/sdk/logical"
@@ -368,6 +371,80 @@ func TestArtAccPermissionTargets(t *testing.T) {
 		require.Nil(t, role)
 		require.NoError(t, err)
 	})
+}
+
+func TestRoleApplyRetriesGroupCreation(t *testing.T) {
+	const roleName = "retry-group-role"
+	const rawPT = `[{"repo":{"repositories":["repo"],"operations":["read"]}}]`
+	role := &RoleStorageEntry{Name: roleName, RoleID: roleID(roleName)}
+	group := groupName(role)
+	target := permissionTargetName(roleName, 0)
+	wantGroup := fmt.Sprintf(`{"name":%q,"description":"vault plugin group for %s","auto_join":false,"admin_privileges":false}`, group, roleName)
+	wantTarget := fmt.Sprintf(`{"name":%q,"repo":{"repositories":["repo"],"actions":{"groups":{%q:["read"]}}}}`, target, group)
+
+	for _, test := range []struct {
+		name            string
+		transientStatus int
+		successStatus   int
+	}{
+		{"rate limit then created", http.StatusTooManyRequests, http.StatusCreated},
+		{"unavailable then already exists", http.StatusServiceUnavailable, http.StatusConflict},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var groupAttempts, permissionAttempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer fake-token", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				body, err := io.ReadAll(r.Body)
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.Method + " " + r.URL.EscapedPath() {
+				case "POST /access/api/v2/groups":
+					assert.JSONEq(t, wantGroup, string(body))
+					if groupAttempts.Add(1) == 1 {
+						w.Header().Set("Retry-After", "0")
+						w.WriteHeader(test.transientStatus)
+						_, _ = io.WriteString(w, "transient group error")
+						return
+					}
+					w.WriteHeader(test.successStatus)
+				case "PUT /artifactory/api/v2/security/permissions/" + target:
+					permissionAttempts.Add(1)
+					assert.Equal(t, int32(2), groupAttempts.Load(), "group attempts before writing permissions")
+					assert.JSONEq(t, wantTarget, string(body))
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.EscapedPath())
+					w.WriteHeader(http.StatusTeapot)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			backend, storage := getTestBackend(t, false)
+			testConfigUpdate(t, backend, storage, map[string]interface{}{
+				"base_url": server.URL, "bearer_token": "fake-token", "client_timeout": "1s", "max_ttl": "12h",
+			})
+			req := &logical.Request{Storage: storage}
+			resp, err := testRoleUpdate(req, backend, t, roleName, map[string]interface{}{
+				"token_ttl": "1h", "max_ttl": "12h", "permission_targets": rawPT,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, int32(2), groupAttempts.Load(), "group attempts")
+			assert.Equal(t, int32(1), permissionAttempts.Load(), "permission target writes")
+			require.False(t, resp.IsError(), "Vault response: %v", resp.Data)
+			assert.Equal(t, role.RoleID, resp.Data["role_id"])
+
+			readback, err := testRoleRead(req, backend, t, roleName)
+			require.NoError(t, err)
+			require.NotNil(t, readback)
+			assert.Equal(t, rawPT, readback.Data["permission_targets"])
+			assert.Equal(t, int64(3600), readback.Data["token_ttl"])
+			assert.Equal(t, int64(43200), readback.Data["max_ttl"])
+		})
+	}
 }
 
 func TestPathRole(t *testing.T) {
