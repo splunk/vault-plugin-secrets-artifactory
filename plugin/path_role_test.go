@@ -16,12 +16,17 @@ package artifactorysecrets
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/vault/sdk/logical"
-	"github.com/jfrog/jfrog-client-go/artifactory"
 	"github.com/jfrog/jfrog-client-go/artifactory/services"
 	"github.com/mitchellh/mapstructure"
 	"github.com/stretchr/testify/assert"
@@ -70,7 +75,8 @@ func TestArtAccPathRole(t *testing.T) {
 			}
 			t.Run(roleName, func(t *testing.T) {
 				t.Parallel()
-				mustRoleCreate(req, backend, t, roleName, data)
+				request := *req
+				mustRoleCreate(&request, backend, t, roleName, data)
 			})
 		}
 	})
@@ -367,6 +373,80 @@ func TestArtAccPermissionTargets(t *testing.T) {
 	})
 }
 
+func TestRoleApplyRetriesGroupCreation(t *testing.T) {
+	const roleName = "retry-group-role"
+	const rawPT = `[{"repo":{"repositories":["repo"],"operations":["read"]}}]`
+	role := &RoleStorageEntry{Name: roleName, RoleID: roleID(roleName)}
+	group := groupName(role)
+	target := permissionTargetName(roleName, 0)
+	wantGroup := fmt.Sprintf(`{"name":%q,"description":"vault plugin group for %s","auto_join":false,"admin_privileges":false}`, group, roleName)
+	wantTarget := fmt.Sprintf(`{"name":%q,"repo":{"repositories":["repo"],"actions":{"groups":{%q:["read"]}}}}`, target, group)
+
+	for _, test := range []struct {
+		name            string
+		transientStatus int
+		successStatus   int
+	}{
+		{"rate limit then created", http.StatusTooManyRequests, http.StatusCreated},
+		{"unavailable then already exists", http.StatusServiceUnavailable, http.StatusConflict},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var groupAttempts, permissionAttempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer fake-token", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+				body, err := io.ReadAll(r.Body)
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.Method + " " + r.URL.EscapedPath() {
+				case "POST /access/api/v2/groups":
+					assert.JSONEq(t, wantGroup, string(body))
+					if groupAttempts.Add(1) == 1 {
+						w.Header().Set("Retry-After", "0")
+						w.WriteHeader(test.transientStatus)
+						_, _ = io.WriteString(w, "transient group error")
+						return
+					}
+					w.WriteHeader(test.successStatus)
+				case "PUT /artifactory/api/v2/security/permissions/" + target:
+					permissionAttempts.Add(1)
+					assert.Equal(t, int32(2), groupAttempts.Load(), "group attempts before writing permissions")
+					assert.JSONEq(t, wantTarget, string(body))
+					w.WriteHeader(http.StatusCreated)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.EscapedPath())
+					w.WriteHeader(http.StatusTeapot)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			backend, storage := getTestBackend(t, false)
+			testConfigUpdate(t, backend, storage, map[string]interface{}{
+				"base_url": server.URL, "bearer_token": "fake-token", "client_timeout": "1s", "max_ttl": "12h",
+			})
+			req := &logical.Request{Storage: storage}
+			resp, err := testRoleUpdate(req, backend, t, roleName, map[string]interface{}{
+				"token_ttl": "1h", "max_ttl": "12h", "permission_targets": rawPT,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.Equal(t, int32(2), groupAttempts.Load(), "group attempts")
+			assert.Equal(t, int32(1), permissionAttempts.Load(), "permission target writes")
+			require.False(t, resp.IsError(), "Vault response: %v", resp.Data)
+			assert.Equal(t, role.RoleID, resp.Data["role_id"])
+
+			readback, err := testRoleRead(req, backend, t, roleName)
+			require.NoError(t, err)
+			require.NotNil(t, readback)
+			assert.Equal(t, rawPT, readback.Data["permission_targets"])
+			assert.Equal(t, int64(3600), readback.Data["token_ttl"])
+			assert.Equal(t, int64(43200), readback.Data["max_ttl"])
+		})
+	}
+}
+
 func TestPathRole(t *testing.T) {
 	t.Parallel()
 	req, backend := newArtMockEnv(t)
@@ -546,12 +626,16 @@ func TestPathRole(t *testing.T) {
 }
 
 // assertPermissionTarget inspects the actual PermissionTarget in Artifactory against the one in vault role.
-func assertPermissionTarget(t *testing.T, ac artifactory.ArtifactoryServicesManager, role *RoleStorageEntry, permissionTargetIndex int) {
+func assertPermissionTarget(t *testing.T, ac *artifactoryClient, role *RoleStorageEntry, permissionTargetIndex int) {
 	t.Helper()
 	ptName := permissionTargetName(role.Name, permissionTargetIndex)
 	expected := role.PermissionTargets[permissionTargetIndex]
-	actual, err := ac.GetPermissionTarget(ptName)
+	body, err := ac.sendJSON(singleAttempt, http.MethodGet, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil, http.StatusOK)
 	require.NoError(t, err, "Error retrieving permission target from Artifactory")
+	var actual services.PermissionTargetParams
+	require.NoError(t, json.Unmarshal(body, &actual))
+	require.NotNil(t, actual.Repo)
+	require.NotNil(t, actual.Repo.Actions)
 
 	assert.Equal(t, expected.Repo.IncludePatterns, actual.Repo.IncludePatterns, "permission target IncludePatterns should match permission target input provided to vault")
 	if len(expected.Repo.ExcludePatterns) == 1 && expected.Repo.ExcludePatterns[0] == "" {
@@ -567,24 +651,18 @@ func assertPermissionTarget(t *testing.T, ac artifactory.ArtifactoryServicesMana
 	assert.ElementsMatch(t, expected.Repo.Operations, actualGroupOperations)
 }
 
-func assertPermissionTargetDeleted(t *testing.T, ac artifactory.ArtifactoryServicesManager, role *RoleStorageEntry, permissionTargetIndex int) {
+func assertPermissionTargetDeleted(t *testing.T, ac *artifactoryClient, role *RoleStorageEntry, permissionTargetIndex int) {
 	t.Helper()
 	ptName := permissionTargetName(role.Name, permissionTargetIndex)
-	actual, err := ac.GetPermissionTarget(ptName)
-	assert.Nil(t, actual)
+	_, err := ac.sendJSON(singleAttempt, http.MethodGet, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil, http.StatusNotFound)
 	assert.NoError(t, err)
 }
 
-func assertGroupDeleted(t *testing.T, ac artifactory.ArtifactoryServicesManager, role *RoleStorageEntry) {
+func assertGroupDeleted(t *testing.T, ac *artifactoryClient, role *RoleStorageEntry) {
 	t.Helper()
-	params := services.GroupParams{
-		GroupDetails: services.Group{
-			Name: groupName(role),
-		},
-	}
-	group, err := ac.GetGroup(params)
-	assert.NoError(t, err, "Artifactory should return nil error for non-existent group")
-	assert.Nil(t, group, "Group %s should be deleted", groupName(role))
+	name := groupName(role)
+	_, err := ac.sendJSON(singleAttempt, http.MethodGet, accessGroupsAPI+"/"+url.PathEscape(name), nil, http.StatusNotFound)
+	assert.NoError(t, err, "Group %s should be deleted", name)
 }
 
 func testRoleCreate(req *logical.Request, b logical.Backend, t *testing.T, roleName string, data map[string]interface{}) (*logical.Response, error) {

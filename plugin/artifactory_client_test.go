@@ -16,6 +16,8 @@ package artifactorysecrets
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,7 +26,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/vault/sdk/logical"
-	"github.com/jfrog/jfrog-client-go/artifactory"
 	"github.com/jfrog/jfrog-client-go/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,12 +61,11 @@ func TestArtAccNewClient(t *testing.T) {
 	username := os.Getenv("ARTIFACTORY_USER")
 	password := os.Getenv("ARTIFACTORY_PASSWORD")
 
-	require := require.New(t)
-	require.NotEmpty(baseUrl)
-	require.NotEmpty(bearerToken)
-	require.NotEmpty(username)
-	require.NotEmpty(password)
-	require.True(strings.HasSuffix(baseUrl, "/"))
+	require.NotEmpty(t, baseUrl)
+	require.NotEmpty(t, bearerToken)
+	require.NotEmpty(t, username)
+	require.NotEmpty(t, password)
+	require.True(t, strings.HasSuffix(baseUrl, "/"))
 
 	tests := []struct {
 		name   string
@@ -93,16 +93,13 @@ func TestArtAccNewClient(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			c, err := NewClient(test.config)
-			assert.NoError(t, err)
-			assert.NotNil(t, c)
+			require.NoError(t, err)
 			assert.True(t, c.Valid())
-			ac, ok := c.(*artifactoryClient)
-			require.True(ok)
 
-			// call an api endpoint to verify working auth
-			users, err := ac.client.GetAllUsers()
-			require.NoError(err)
-			require.NotNil(users)
+			// Probe authentication with the same endpoint used before the refactor.
+			body, err := c.(*artifactoryClient).sendJSON(singleAttempt, http.MethodGet, "/artifactory/api/security/users", nil, http.StatusOK)
+			require.NoError(t, err)
+			require.NotEmpty(t, body)
 		})
 	}
 }
@@ -167,6 +164,98 @@ func TestCreateOrUpdatePermissionTargetConflictBody(t *testing.T) {
 	assert.Contains(t, err.Error(), "some artifactory conflict detail")
 }
 
+func TestCreateOrReplaceGroupAccessAPI(t *testing.T) {
+	t.Parallel()
+
+	role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{name: "created", status: http.StatusCreated, body: `{"name":"x"}`},
+		{name: "already exists", status: http.StatusConflict, body: `{"errors":[{"code":"CONFLICT"}]}`},
+		{name: "bad request", status: http.StatusBadRequest, body: `bad input`, wantErr: "HTTP 400: bad input"},
+		{name: "server error", status: http.StatusInternalServerError, body: `boom`, wantErr: "HTTP 500: boom"},
+	}
+
+	for _, test := range tests {
+		test := test // capture range var
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newJFrogTestServer(t, http.MethodPost, "/access/api/v2/groups", test.status, test.body, func(r *http.Request) {
+				assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+
+				raw, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				var got map[string]interface{}
+				require.NoError(t, json.Unmarshal(raw, &got))
+				assert.Equal(t, groupName(role), got["name"])
+				assert.Equal(t, "vault plugin group for role", got["description"])
+				assert.Equal(t, false, got["auto_join"])
+				assert.Equal(t, false, got["admin_privileges"])
+			})
+
+			c, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "token"})
+			require.NoError(t, err)
+
+			err = c.CreateOrReplaceGroup(role)
+			if test.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), groupName(role))
+			assert.Contains(t, err.Error(), test.wantErr)
+		})
+	}
+}
+
+func TestDeleteGroupAccessAPI(t *testing.T) {
+	t.Parallel()
+
+	role := &RoleStorageEntry{Name: "role", RoleID: roleID("role")}
+
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{name: "deleted", status: http.StatusNoContent},
+		{name: "deleted with response", status: http.StatusOK, body: "deleted"},
+		{name: "not found", status: http.StatusNotFound, body: `{"errors":[{"code":"NOT_FOUND"}]}`},
+		{name: "forbidden", status: http.StatusForbidden, body: `denied`, wantErr: "HTTP 403: denied"},
+	}
+
+	for _, test := range tests {
+		test := test // capture range var
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newJFrogTestServer(t, http.MethodDelete, "/access/api/v2/groups/"+groupName(role), test.status, test.body, func(r *http.Request) {
+				assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
+			})
+
+			c, err := NewClient(&ConfigStorageEntry{BaseURL: server.URL, BearerToken: "token"})
+			require.NoError(t, err)
+
+			err = c.DeleteGroup(role)
+			if test.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), groupName(role))
+			assert.Contains(t, err.Error(), test.wantErr)
+		})
+	}
+}
+
 type mockArtifactoryClient struct{}
 
 var _ Client = &mockArtifactoryClient{}
@@ -192,9 +281,8 @@ func (ac *mockArtifactoryClient) CreateToken(tokenReq TokenCreateEntry, role *Ro
 	return auth.CreateTokenResponseData{}, nil
 }
 
-// getAccClient returns the underlying artifactory services manager for full access to the Artifactory API.
-// This is used in integration tests to validate permission targets and groups.
-func mustGetAccClient(ctx context.Context, t *testing.T, req *logical.Request, b logical.Backend) artifactory.ArtifactoryServicesManager {
+// mustGetAccClient gives acceptance tests access to the cached HTTP client for readback.
+func mustGetAccClient(ctx context.Context, t *testing.T, req *logical.Request, b logical.Backend) *artifactoryClient {
 	t.Helper()
 
 	backend, ok := b.(*ArtifactoryBackend)
@@ -203,9 +291,8 @@ func mustGetAccClient(ctx context.Context, t *testing.T, req *logical.Request, b
 	ac, err := backend.getClient(ctx, req.Storage)
 	require.NoError(t, err, "Artifactory client error: %s", err)
 
-	// get the actual Jfrog Client
 	acImpl, ok := ac.(*artifactoryClient)
 	require.True(t, ok, "invalid artifactory client implementation")
 
-	return acImpl.client
+	return acImpl
 }

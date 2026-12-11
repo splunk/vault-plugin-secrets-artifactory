@@ -45,10 +45,6 @@ func roleID(roleName string) string {
 	return fmt.Sprintf("%x", roleID)[:roleIDHashLen]
 }
 
-func ptr[T any](v T) *T {
-	return &v
-}
-
 func tokenUsername(roleName string) string {
 	fullUsername := fmt.Sprintf("%s.%s", tokenUsernamePrefix, roleName)
 	tokenUser := fullUsername
@@ -66,16 +62,6 @@ func trimEndpoints(url string) string {
 	s = strings.TrimSuffix(s, "/artifactory")
 
 	return s
-}
-
-func ensureAccessURL(url string) string {
-	s := trimEndpoints(url)
-	return fmt.Sprintf("%s/access/", s)
-}
-
-func ensureArtifactoryURL(url string) string {
-	s := trimEndpoints(url)
-	return fmt.Sprintf("%s/artifactory/", s)
 }
 
 func convertPermissionTarget(fromPt *PermissionTarget, toPt *services.PermissionTargetParams, groupName, ptName string) {

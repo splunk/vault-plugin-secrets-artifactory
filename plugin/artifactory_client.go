@@ -15,26 +15,38 @@
 package artifactorysecrets
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/jfrog/jfrog-client-go/access"
-	accessauth "github.com/jfrog/jfrog-client-go/access/auth"
+	"github.com/hashicorp/go-retryablehttp"
 	accessservices "github.com/jfrog/jfrog-client-go/access/services"
-	"github.com/jfrog/jfrog-client-go/artifactory"
-	artauth "github.com/jfrog/jfrog-client-go/artifactory/auth"
 	"github.com/jfrog/jfrog-client-go/artifactory/services"
 	"github.com/jfrog/jfrog-client-go/auth"
-	artconfig "github.com/jfrog/jfrog-client-go/config"
-	"github.com/jfrog/jfrog-client-go/utils/log"
+	jfrogutils "github.com/jfrog/jfrog-client-go/utils"
 )
 
 const (
 	clientTTL = 30 * time.Minute
+
+	accessGroupsAPI      = "/access/api/v2/groups"
+	accessTokensAPI      = "/access/api/v1/tokens"
+	permissionTargetsAPI = "/artifactory/api/v2/security/permissions"
+)
+
+type retryMode uint8
+
+const (
+	singleAttempt retryMode = iota
+	retryTransientFailures
 )
 
 type Client interface {
@@ -47,10 +59,11 @@ type Client interface {
 }
 
 type artifactoryClient struct {
-	client       artifactory.ArtifactoryServicesManager
-	accessClient *access.AccessServicesManager
-
-	expiration time.Time
+	retryClient   *retryablehttp.Client
+	baseURL       string
+	authorization string
+	userAgent     string
+	expiration    time.Time
 }
 
 var _ Client = &artifactoryClient{}
@@ -60,108 +73,132 @@ func NewClient(config *ConfigStorageEntry) (Client, error) {
 		return nil, fmt.Errorf("artifactory backend configuration has not been set up")
 	}
 
-	ac := &artifactoryClient{
-		expiration: time.Now().Add(clientTTL),
-	}
-
-	log.SetLogger(log.NewLogger(log.INFO, io.Discard))
-
-	artifactoryDetails := artauth.NewArtifactoryDetails()
-	artifactoryDetails.SetUrl(ensureArtifactoryURL(config.BaseURL))
-
-	// For Access microservice
-	accessDetails := accessauth.NewAccessDetails()
-	accessDetails.SetUrl(ensureAccessURL(config.BaseURL))
-
-	if config.BearerToken != "" {
-		artifactoryDetails.SetAccessToken(config.BearerToken)
-		accessDetails.SetAccessToken(config.BearerToken)
-	} else if config.Username != "" && config.Password != "" {
-		artifactoryDetails.SetUser(config.Username)
-		artifactoryDetails.SetPassword(config.Password)
-		accessDetails.SetUser(config.Username)
-		accessDetails.SetPassword(config.Password)
-	} else {
+	var authorization string
+	switch {
+	case config.BearerToken != "":
+		authorization = "Bearer " + config.BearerToken
+	case config.Username != "" && config.Password != "":
+		authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(config.Username+":"+config.Password))
+	default:
 		return nil, fmt.Errorf("bearer token and/or username/password not configured")
 	}
 
-	// Note: do not reuse Vault request context here as this client is cached between requests.
-	artifactoryServiceConfig, err := artconfig.NewConfigBuilder().
-		SetServiceDetails(artifactoryDetails).
-		SetOverallRequestTimeout(config.ClientTimeout).
-		// SetDryRun(false).
-		SetContext(context.Background()).
-		SetThreads(1).
-		Build()
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to build artifactory service config - %w", err)
+	// The retry wrapper can close idle connections on failure. Keep the pool local to the mount.
+	transport := http.DefaultTransport
+	if pool, ok := transport.(*http.Transport); ok {
+		transport = pool.Clone()
 	}
-
-	client, err := artifactory.New(artifactoryServiceConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build artifactory client - %w", err)
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   config.ClientTimeout,
+		// Keep authenticated writes on the configured JFrog endpoint.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-
-	ac.client = client
-
-	accessServicesConfig, err := artconfig.NewConfigBuilder().
-		SetServiceDetails(accessDetails).
-		SetContext(context.Background()).
-		SetThreads(1).
-		Build()
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to build access service config - %w", err)
-	}
-
-	accessClient, err := access.New(accessServicesConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build access client - %w", err)
-	}
-
-	ac.accessClient = accessClient
-	return ac, nil
+	return &artifactoryClient{
+		retryClient: &retryablehttp.Client{
+			HTTPClient:   httpClient,
+			RetryMax:     3,
+			RetryWaitMin: 100 * time.Millisecond,
+			RetryWaitMax: time.Second,
+			CheckRetry:   retryablehttp.DefaultRetryPolicy,
+			Backoff:      retryablehttp.DefaultBackoff,
+			ErrorHandler: retryablehttp.PassthroughErrorHandler,
+		},
+		baseURL:       trimEndpoints(config.BaseURL),
+		authorization: authorization,
+		userAgent:     jfrogutils.GetUserAgent(),
+		expiration:    time.Now().Add(clientTTL),
+	}, nil
 }
 
 func (ac *artifactoryClient) Valid() bool {
 	return ac != nil && time.Now().Before(ac.expiration)
 }
 
-func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
-	params := services.GroupParams{
-		GroupDetails: services.Group{
-			Name:            groupName(role),
-			AutoJoin:        ptr(false),
-			AdminPrivileges: ptr(false),
-		},
+func (ac *artifactoryClient) sendJSON(retry retryMode, method, path string, payload any, acceptedStatus ...int) ([]byte, error) {
+	var content io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("error encoding request: %w", err)
+		}
+		content = bytes.NewReader(encoded)
 	}
 
-	group, err := ac.client.GetGroup(params)
+	ctx := context.Background()
+	if timeout := ac.retryClient.HTTPClient.Timeout; retry == retryTransientFailures && timeout > 0 {
+		// All attempts, backoff, and the final body read share the same deadline.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, ac.baseURL+path, content)
 	if err != nil {
-		return fmt.Errorf("error fetching a group '%s' - %s", groupName(role), err)
+		return nil, err
 	}
-	if group != nil {
-		params.ReplaceIfExists = true
-		params.GroupDetails = *group
-		return ac.client.UpdateGroup(params)
+	req.Header.Set("Authorization", ac.authorization)
+	req.Header.Set("User-Agent", ac.userAgent)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	params.GroupDetails.Description = fmt.Sprintf("vault plugin group for %s", role.Name)
-	return ac.client.CreateGroup(params)
+
+	resp, err := ac.doRequest(req, retry)
+	if resp != nil {
+		defer func() { _ = resp.Body.Close() }()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("HTTP %d: error reading response: %w", resp.StatusCode, err)
+	}
+	if !slices.Contains(acceptedStatus, resp.StatusCode) {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return body, nil
 }
 
-func (ac *artifactoryClient) DeleteGroup(role *RoleStorageEntry) error {
-	params := services.GroupParams{
-		GroupDetails: services.Group{
-			Name: groupName(role),
-		},
+func (ac *artifactoryClient) doRequest(req *http.Request, retry retryMode) (*http.Response, error) {
+	if retry != retryTransientFailures {
+		return ac.retryClient.HTTPClient.Do(req)
 	}
-	group, err := ac.client.GetGroup(params)
+	retryReq, err := retryablehttp.FromRequest(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if group != nil {
-		return ac.client.DeleteGroup(group.Name)
+	return ac.retryClient.Do(retryReq)
+}
+
+// accessGroup is the request body for POST /access/api/v2/groups.
+type accessGroup struct {
+	Name            string `json:"name"`
+	Description     string `json:"description,omitempty"`
+	AutoJoin        bool   `json:"auto_join"`
+	AdminPrivileges bool   `json:"admin_privileges"`
+}
+
+// CreateOrReplaceGroup makes sure the role group exists. It creates the group with the Access API.
+// If the group already exists (HTTP 409), it leaves the group unchanged.
+func (ac *artifactoryClient) CreateOrReplaceGroup(role *RoleStorageEntry) error {
+	name := groupName(role)
+	group := accessGroup{Name: name, Description: fmt.Sprintf("vault plugin group for %s", role.Name)}
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodPost, accessGroupsAPI, group, http.StatusCreated, http.StatusConflict)
+	if err != nil {
+		return fmt.Errorf("error creating group '%s' - %w", name, err)
+	}
+	return nil
+}
+
+// DeleteGroup deletes the role group with the Access API. A group that does not exist (HTTP 404) is not an error.
+func (ac *artifactoryClient) DeleteGroup(role *RoleStorageEntry) error {
+	name := groupName(role)
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodDelete, accessGroupsAPI+"/"+url.PathEscape(name), nil,
+		http.StatusNoContent, http.StatusOK, http.StatusNotFound)
+	if err != nil {
+		return fmt.Errorf("error deleting group '%s' - %w", name, err)
 	}
 	return nil
 }
@@ -170,22 +207,19 @@ func (ac *artifactoryClient) CreateOrUpdatePermissionTarget(role *RoleStorageEnt
 	params := services.PermissionTargetParams{}
 	convertPermissionTarget(pt, &params, groupName(role), ptName)
 
-	err := ac.client.UpdatePermissionTarget(params)
-	// jfrog-client-go maps any HTTP 409 to a fixed "already exists" message and drops the response body.
-	var conflictErr *services.PermissionTargetAlreadyExistsError
-	if errors.As(err, &conflictErr) && conflictErr.InnerError != nil {
-		return fmt.Errorf("conflict updating permission target '%s' - %w", ptName, conflictErr.InnerError)
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodPut, permissionTargetsAPI+"/"+url.PathEscape(ptName), params,
+		http.StatusOK, http.StatusCreated)
+	if err != nil {
+		return fmt.Errorf("error updating permission target '%s' - %w", ptName, err)
 	}
-	return err
+	return nil
 }
 
 func (ac *artifactoryClient) DeletePermissionTarget(ptName string) error {
-	params, err := ac.client.GetPermissionTarget(ptName)
+	_, err := ac.sendJSON(retryTransientFailures, http.MethodDelete, permissionTargetsAPI+"/"+url.PathEscape(ptName), nil,
+		http.StatusOK, http.StatusNotFound)
 	if err != nil {
-		return err
-	}
-	if params != nil {
-		return ac.client.DeletePermissionTarget(params.Name)
+		return fmt.Errorf("error deleting permission target '%s' - %w", ptName, err)
 	}
 	return nil
 }
@@ -210,5 +244,14 @@ func (ac *artifactoryClient) CreateToken(tokenReq TokenCreateEntry, role *RoleSt
 		Description: fmt.Sprintf("Generated from %s", pluginPrefix),
 	}
 
-	return ac.accessClient.CreateAccessToken(params)
+	var token auth.CreateTokenResponseData
+	// JFrog can issue the token even if the response fails.
+	body, err := ac.sendJSON(singleAttempt, http.MethodPost, accessTokensAPI, params, http.StatusOK)
+	if err != nil {
+		return token, fmt.Errorf("error creating token - %w", err)
+	}
+	if err := json.Unmarshal(body, &token); err != nil {
+		return token, fmt.Errorf("error decoding token response: %w", err)
+	}
+	return token, nil
 }
