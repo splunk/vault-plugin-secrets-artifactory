@@ -34,10 +34,13 @@ in addition to being able to specify a pre-existing group.
 ## Requirements
 
 - Go: 1.25 or above
-- **Artifactory: 7.21.1** or above (for Access API support)
+- **Artifactory: 7.49.3** or above for the [Access group APIs][group-api-migration].
 - **Artifactory Pro or above is required** for the [API endpoints][artifactory-api-ref] used by
   this plugin. A license key will be needed to spin up the full dev environment.
-- token with admin privileges to manage groups and permission targets and to create tokens
+- Use an admin bearer token for the following API calls.
+  - `POST /access/api/v2/groups` and `DELETE /access/api/v2/groups/{name}` to manage groups.
+  - `PUT` and `DELETE` on `/artifactory/api/v2/security/permissions/{name}` to manage permission targets.
+  - `POST /access/api/v1/tokens` to issue tokens.
 
 ## Getting Started
 
@@ -82,9 +85,13 @@ username        auto-vault-plugin-user.ci-role
 ```
 
 
-**Note:** If username/password is used, [Enable Token Generation via
-API](https://jfrog.com/help/r/jfrog-platform-administration-documentation/enable-token-generation-via-api)
-is required to be set in the Artifactory instance.
+The plugin uses the bearer token when you supply both forms of authentication. If you use an admin
+username and password, make sure your JFrog instance accepts basic authentication on each required
+endpoint. Enable token generation via API on that instance. [JFrog instructions][enable-token-api]
+
+Set `client_timeout` in seconds on the `/config` path. A new configuration defaults to 30 seconds.
+The timeout applies to group, permission target, and token calls. It covers all attempts, retry
+waits, and the response body for each call.
 
 ## Documents
 
@@ -247,6 +254,8 @@ open coverage.html
 [codecov]:https://codecov.io/gh/splunk/vault-plugin-secrets-artifactory
 [codecov-badge]:https://codecov.io/gh/splunk/vault-plugin-secrets-artifactory/branch/main/graph/badge.svg
 [design-doc]:https://docs.google.com/document/d/1lfWFeutKLKrS39qFHDMmTZba5-6j628irv8HNLpASfc/edit#
+[enable-token-api]:https://jfrog.com/help/r/jfrog-platform-administration-documentation/enable-token-generation-via-api
+[group-api-migration]:https://docs.jfrog.com/integrations/docs/deprecated-jfrog-apis#create-or-replace-group-deprecated
 [go-report-card]:https://goreportcard.com/report/github.com/splunk/vault-plugin-secrets-artifactory
 [go-report-card-badge]:https://goreportcard.com/badge/github.com/splunk/vault-plugin-secrets-artifactory
 [go-version-badge]:https://img.shields.io/github/go-mod/go-version/splunk/vault-plugin-secrets-artifactory
